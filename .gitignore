@@ -190,7 +190,10 @@ cython_debug/
 
 # 开发过程文件
 开发/
+# 测试运行在插件目录内生成的 AstrBot 运行时残留（cmd_config.json / t2i_templates / temp）
+data/
 .trae/rules/
+CLAUDE.md
 # Ruff stuff:
 .ruff_cache/
 

@@ -1,5 +1,40 @@
 # Changelog
 
+## [1.5.5] - 2026-08-09
+### Fixed
+- **压缩检测重写（修复 v1.5.4 误触发）**：v1.5.4 用 `req.contexts` 长度下降作压缩信号，但 AstrBot 在 `enforce_max_turns` 窗口滑动 / `truncate_by_halving` 时**常规**缩短历史，普通截断也会强制完整重注入并清零 `full_round_counter`，精简档收益被抹掉；且 `_history_len` 按 cache_key 记录而信号是共享群历史，一次群截断误判全员。现改为：**len-drop 仅作门**，命中后扫最后 N 条历史中**插件自注入标记 `<ic:{user_id}>`**（随注入文本写入、与用户模板无关）——标记仍在→不重注（消除误触发）；标记消失→强制完整重注入（真实丢失自愈）。标记 per-user，天然消除群历史键粒度错配。`_history_len` 保留为门，值改 `(len, 时间戳)` 并按龄清理。**仅 `inject_no_save=false` 模式检测**；`true` 模式注入本就不持久化、每轮重注入，回到 v1.5.3 行为。
+- **模板格式化崩溃**：`affection_change_hint` / `time_format_template` 两处裸 `.format()` 缺保护，配置模板含未知占位符即抛 KeyError/ValueError 崩掉整个 `on_llm_request`。新增 `utils.safe_format`（失败回退原文本 + warning）统一兜底。
+- **`time_granularity=0` 除零**：`total_minutes // granularity` 对 0 抛 ZeroDivisionError，改为 `max(1, ...)` 钳制。
+- **save 模式关精简档不注入**：外层门漏 `not enable_compact or full_inject_interval<=0`，`inject_no_save=false` + 关精简档时第 1 轮后永不注入；补上后每轮完整注入，与配置 hint 一致。
+- **关系绑定 0 值绕过门槛**：`==0` 哨兵把「无记录」与「真为 0」混同，真 0 好感度用户可绑定关系；新增 `db.get_affection_or_none` 区分，仅「无记录」才回退全局最高。
+- **Web API 非法输入 500**：4 处 `int()` 对非数字返回 500 泄漏内部错误、`duration_minutes<=0` 静默写入过期屏蔽；改为非数字/非正数返回 400。
+- **排行 T2I 错误形状崩溃**：`ret['data']['id']` 在 T2I 返回错误形状时 KeyError 穿透指令；增加返回体守卫 + `rank_affection` try/except 友好兜底。
+
+### Changed
+- **`_calculate_decay` datetime 归一**：历史/迁移数据含时区时 `fromisoformat` 返回 aware、减法抛 TypeError；解析后统一 naive。
+- **`PLUGIN_NAME` 收敛到 `utils`**：main.py / webapi.py 统一引用，消除双份常量漂移风险。
+- **群名 TTL 缓存**：`get_group_name` 增加 30 分钟内存缓存，消除每轮群请求的网络往返。
+
+### Removed
+- **`commands.py` 死 try/except**、**`render_test.py` 死文件**：残留开发脚本（引用拆分前 main.py、内置局域网 T2I 端点）删除，排行模板由 commands.py 独占。
+
+### Notes
+- **撤销 v1.5.4 文档误述**：v1.5.4 开发日志所称「no_save=false 兜底周期生效」不实——`full_round_counter` 仅在精简分支前进、save 模式永不触达，且 save 模式注入持久化于历史本无需周期兜底（仅压缩丢失需兜底）。本版以标记检测作为 save 模式的唯一丢失兜底。
+- 无数据库 schema 变更、无配置项增删（仅 `reinject_on_compress` hint 文案更新为标记检测语义）；v1.5.4 既有 REG 回归全过。
+
+## [1.5.4] - 2026-08-09
+### Fixed
+- **上下文压缩后注入消失且不再重注入**：同一人连续对话触发 AstrBot 上下文压缩（LLM 总结或轮次截断）时，已注入的好感度/关系/时间上下文随旧轮次被移除，快照却判定"无变化"，导致完整标签永久消失、机器人"突然不认识对话者"。现新增压缩检测：`on_llm_request` 记录每次 `req.contexts` 历史长度，检测到长度下降（压缩/截断/清空会话的确定性信号）即强制完整重注入。`inject_no_save=false`（注入持久化）与 `true` 两种模式均覆盖：前者打破"无变化不重复注入"、后者升级为完整档。撤销 v1.5.2 §7.1「影响可忽略」结论。
+
+### Added
+- **`reinject_on_compress` 配置项**（bool，默认 `true`）：压缩检测重注入总开关。关闭则回到 v1.5.3 行为。
+
+### Changed
+- **模块拆分（纯移动重构）**：`main.py`（1446 行）按职责拆分为 `utils.py`（纯函数）/ `injector.py`（注入引擎 + 状态）/ `commands.py`（指令逻辑）/ `webapi.py`（13 个 Web API）/ `tools.py`（LLM 工具主体），`db.py` 保持不动。全部 `@filter.*` 装饰方法保留在 `main.py` 薄壳并委托 service（AstrBot 按 `__module__` 分发 handler，搬走会静默丢弃），因此指令配置零丢失、行为无变化。
+
+### Notes
+- 无数据库迁移、无 Web API 变更、无指令变更。`no_save=false` 既有语义完全保留：无维度变化、未发生压缩时不重复注入（v1.4.x 行为不变），仅「压缩被检测到」这一实际发生内容丢失的信号打破该语义。
+
 ## [1.5.3] - 2026-07-17
 ### Fixed
 - **模板格式化崩溃（#2 #3 #12）**：`inject_template` / `inject_template_compact` / `affection_rules[].change_hint_template` 三处 `.format()` 缺少异常保护，管理员拼错占位符（如 `{nicknmae}`）会每条消息抛 `KeyError`、`on_llm_request` 崩溃、注入全线失效。现套用 `_format_relationship` 的 try/except 模式，格式化失败回退原文本并打 warning 日志。

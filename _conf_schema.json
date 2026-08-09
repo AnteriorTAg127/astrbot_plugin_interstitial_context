@@ -184,6 +184,13 @@
     "obvious_hint": true,
     "default": true
   },
+  "reinject_on_compress": {
+    "type": "bool",
+    "description": "压缩后强制重注入",
+    "hint": "开启后（仅 inject_no_save=false 生效）：检测到历史上下文变短，且最后 N 轮中本用户注入标记 <ic:用户ID> 已消失时，下一轮强制完整重注入上下文，修复「上下文压缩后已注入信息消失且不再重注入」的问题。标记随注入内容自动写入，与模板无关。关闭则回到 v1.5.3 行为：压缩后不检测、不重注入。",
+    "obvious_hint": true,
+    "default": true
+  },
   "inject_system_prompt_position": {
     "type": "string",
     "description": "系统提示词注入位置",

@@ -71,6 +71,7 @@
 - **v1.4.0**：预设关系类型模板列表 `relationship_type_templates`（type + description）
 - **v1.5.0**：精简注入档 `inject_template_compact` + 开关 `enable_compact_inject` + 兜底周期 `full_inject_interval`（默认 10 轮）
 - **v1.5.0**：`context_meta_hint` 一次性写入 system_prompt，享受 provider 端 prompt caching，摊销后基本零成本
+- **v1.5.5**：`reinject_on_compress` 压缩后强制完整重注入（仅 `inject_no_save=false` 生效：检测历史变短且本用户注入标记 `<ic:用户ID>` 消失时重注入，默认开启）
 
 ## 注入内容一览
 
@@ -83,12 +84,16 @@
 | system_prompt | `context_meta_hint` *(v1.5.0)* | 每次请求，非空时；供 provider 端 prompt caching |
 | system_prompt | `relationship_inject_template_private` | 仅私聊已绑定关系时 |
 | user 消息 | `affection_rules[i].change_hint_template` | 完整档且（等级变化或 `no_save`）时；随等级变化故走 user 消息 |
-| user 消息 | `inject_template`（完整档） | 首次 / 等级·关系·时段·发话人变化 / 每 `full_inject_interval` 轮兜底 |
+| user 消息 | `inject_template`（完整档） | 首次 / 等级·关系·时段·发话人变化 / 每 `full_inject_interval` 轮兜底 / 压缩后注入标记 `<ic:用户ID>` 消失时强制恢复（v1.5.5，`reinject_on_compress` 控制） |
 | user 消息 | `inject_template_compact`（精简档, v1.5.0） | 完整档条件都不满足的中间轮次（仅 `no_save=true`） |
 | user 消息 | `relationship_inject_template_group` | 仅群聊，完整档且已绑定关系 |
 | user 消息 | `relationship_disambiguation_template` | 仅群聊，切换发话人时一次性注入（完整/精简档均拼） |
 
 ## 升级注意
+
+**v1.5.5（推荐升级）**：压缩检测重写——v1.5.4 的「历史长度下降即重注入」改为「len-drop 仅作门，再检查最后 N 轮中本用户注入标记 `<ic:用户ID>` 是否仍在：标记仍在→不重注（消除常规截断误触发），标记消失→强制完整重注入」。标记随注入文本自动写入、与用户模板无关；仅 `inject_no_save=false` 模式生效。同时修复 17 项评审发现：配置模板格式化不再崩钩子、`time_granularity=0` 防除零、Web API 非法输入返回 400、关系绑定 0 值门槛、排行 T2I 兜底、群名缓存等。无数据库/配置迁移。
+
+**v1.5.4（推荐升级）**：修复「AstrBot 上下文压缩后已注入信息消失且不再重注入」——检测到历史长度下降即强制完整重注入，机器人恢复认识对话者。`inject_no_save=true/false` 两种模式均生效，可用 `reinject_on_compress=false` 关闭回到 v1.5.3 行为。无数据库/配置迁移。
 
 **v1.4.4 → v1.5.0（推荐升级）**：默认开启精简注入档，同一用户连续对话平均节省 60%+ 注入字数。若希望完全回退到 v1.4.4 行为：设 `enable_compact_inject=false` 或 `full_inject_interval=0`，并清空 `context_meta_hint`。无数据库/配置迁移。
 

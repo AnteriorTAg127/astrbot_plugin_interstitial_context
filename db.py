@@ -122,6 +122,17 @@ class AffectionDB:
             row = await cursor.fetchone()
             return row[0] if row else 0
 
+    async def get_affection_or_none(self, user_id: str, session_id: str) -> int | None:
+        """获取好感度，不存在返回 None（用于区分「无记录」与「好感度为 0」）"""
+        await self._ensure_initialized()
+        async with aiosqlite.connect(self._db_path) as conn:
+            cursor = await conn.execute(
+                "SELECT affection FROM affection WHERE user_id = ? AND session_id = ?",
+                (user_id, session_id),
+            )
+            row = await cursor.fetchone()
+            return row[0] if row else None
+
     async def set_affection(
         self, user_id: str, session_id: str, value: int, nickname: str = ""
     ) -> int:
@@ -356,7 +367,7 @@ class AffectionDB:
                 # 私聊: affection:private:{user_id} -> session_id="private:{user_id}", user_id={user_id}
                 # 群聊: affection:{group_id}:{user_id} -> session_id={group_id}, user_id={user_id}
                 if parts.startswith("private:"):
-                    user_id = parts[len("private:"):]
+                    user_id = parts[len("private:") :]
                     session_id = f"private:{user_id}"
                 else:
                     split_idx = parts.rfind(":")
@@ -403,7 +414,7 @@ class AffectionDB:
 
                 parts = key[len("last_active:") :]
                 if parts.startswith("private:"):
-                    user_id = parts[len("private:"):]
+                    user_id = parts[len("private:") :]
                     session_id = f"private:{user_id}"
                 else:
                     split_idx = parts.rfind(":")
@@ -506,8 +517,12 @@ class AffectionDB:
     # ==================== 屏蔽管理（freeze_list） ====================
 
     async def add_mute(
-        self, user_id: str, session_id: str, muted_by: str,
-        mute_reason: str, duration_minutes: int
+        self,
+        user_id: str,
+        session_id: str,
+        muted_by: str,
+        mute_reason: str,
+        duration_minutes: int,
     ) -> int:
         """添加屏蔽记录，返回记录 id。
 
@@ -516,6 +531,7 @@ class AffectionDB:
         """
         await self._ensure_initialized()
         from datetime import datetime, timezone
+
         mute_start = datetime.now(timezone.utc).isoformat()
         async with aiosqlite.connect(self._db_path) as conn:
             existing_cursor = await conn.execute(
@@ -537,7 +553,14 @@ class AffectionDB:
                 """INSERT INTO freeze_list
                        (user_id, session_id, muted_by, mute_reason, mute_start, mute_duration_minutes)
                    VALUES (?, ?, ?, ?, ?, ?)""",
-                (user_id, session_id, muted_by, mute_reason, mute_start, duration_minutes),
+                (
+                    user_id,
+                    session_id,
+                    muted_by,
+                    mute_reason,
+                    mute_start,
+                    duration_minutes,
+                ),
             )
             await conn.commit()
             return cursor.lastrowid
@@ -557,6 +580,7 @@ class AffectionDB:
         """获取某会话中仍有效的屏蔽记录（is_active=1 且未过期）"""
         await self._ensure_initialized()
         from datetime import datetime, timezone
+
         now_ts = datetime.now(timezone.utc).isoformat()
         async with aiosqlite.connect(self._db_path) as conn:
             conn.row_factory = aiosqlite.Row
@@ -575,6 +599,7 @@ class AffectionDB:
         """获取所有仍有效的屏蔽记录（is_active=1 且未过期），用于管理面板"""
         await self._ensure_initialized()
         from datetime import datetime, timezone
+
         now_ts = datetime.now(timezone.utc).isoformat()
         async with aiosqlite.connect(self._db_path) as conn:
             conn.row_factory = aiosqlite.Row
@@ -594,6 +619,7 @@ class AffectionDB:
         """检查指定用户是否被屏蔽，返回记录 dict 或 None"""
         await self._ensure_initialized()
         from datetime import datetime, timezone
+
         now_ts = datetime.now(timezone.utc).isoformat()
         async with aiosqlite.connect(self._db_path) as conn:
             conn.row_factory = aiosqlite.Row
@@ -612,8 +638,7 @@ class AffectionDB:
     # ==================== 关系绑定（relationship） ====================
 
     async def bind_relationship(
-        self, user_id: str, relation_type: str,
-        relation_desc: str, bound_by: str
+        self, user_id: str, relation_type: str, relation_desc: str, bound_by: str
     ) -> bool:
         """绑定用户关系（upsert），返回是否成功。
 
@@ -622,6 +647,7 @@ class AffectionDB:
         """
         await self._ensure_initialized()
         from datetime import datetime, timezone
+
         bound_at = datetime.now(timezone.utc).isoformat()
         async with aiosqlite.connect(self._db_path) as conn:
             await conn.execute(
