@@ -28,6 +28,30 @@ class Injector:
         self._group_name_cache = {}  # {group_id: (群名, 获取时间)}，群名 TTL 缓存
         self._last_cache_cleanup = datetime.now()  # 上次缓存清理时间
 
+    def _strip_user_affection_tags(self, req):
+        """从当前用户消息（req.prompt）与历史 user 消息（req.contexts）中剥离 <affection> 标签。
+
+        只处理 role=user 的文本；注入文本（extra_user_content_parts）与 system_prompt 不含
+        该标签，不受影响。剥离只改本次请求的文本内容，不影响持久化历史。
+        """
+        if getattr(req, "prompt", None):
+            req.prompt = utils.strip_affection_tags(req.prompt)
+        contexts = req.contexts if isinstance(req.contexts, list) else []
+        for ctx in contexts:
+            if not isinstance(ctx, dict) or ctx.get("role") != "user":
+                continue
+            content = ctx.get("content")
+            if isinstance(content, str):
+                ctx["content"] = utils.strip_affection_tags(content)
+            elif isinstance(content, list):
+                for item in content:
+                    if (
+                        isinstance(item, dict)
+                        and item.get("type") == "text"
+                        and isinstance(item.get("text"), str)
+                    ):
+                        item["text"] = utils.strip_affection_tags(item["text"])
+
     def check_rate_limit(self, group_id: str) -> bool:
         """查看指令速率限制（/好感度 查看 使用）"""
         return utils.check_rate_limit(self.p.config, group_id, self._rate_limit)
@@ -178,6 +202,25 @@ class Injector:
                 )
                 event.stop_event()
                 return
+
+        # 0.5 剥离用户消息（含历史）中的好感度协议标签：
+        # 协议规定 <affection>±N</affection> 只能由 LLM 在回复中输出，用户在消息里伪造会
+        # 诱导 LLM 复读标签、并让 on_llm_response 误判好感度（刷分）。任意位置一律剥离。
+        prompt_had_text = bool(getattr(req, "prompt", None))
+        self._strip_user_affection_tags(req)
+        if (
+            prompt_had_text
+            and not getattr(req, "prompt", None)
+            and not getattr(req, "image_urls", None)
+            and not getattr(req, "audio_urls", None)
+            and not getattr(req, "extra_user_content_parts", None)
+        ):
+            # 消息仅含协议标签（剥离后无实质内容），终止请求、不回复
+            logger.info(
+                f"[InterstitialContext] {cache_key} 消息仅含 <affection> 协议标签，已剥离并忽略"
+            )
+            event.stop_event()
+            return
 
         # 更新昵称
         if nickname:

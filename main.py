@@ -1,10 +1,9 @@
-import re
-
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, register
 
+from . import utils
 from .commands import CommandService
 from .db import AffectionDB
 from .injector import Injector
@@ -13,7 +12,7 @@ from .utils import PLUGIN_NAME, get_session_id
 from .webapi import WebApiService
 
 
-@register(PLUGIN_NAME, "AnteriorTAg127", "轻量上下文注入插件", "1.5.5")
+@register(PLUGIN_NAME, "AnteriorTAg127", "轻量上下文注入插件", "1.5.6")
 class InterstitialContextPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -57,33 +56,41 @@ class InterstitialContextPlugin(Star):
     async def on_llm_response(self, event: AstrMessageEvent, response: LLMResponse):
         """LLM 回复后解析好感度变化"""
         resp_text = response.completion_text or ""
-        pattern = r"<affection>([+-]?\d+)</affection>"
-        matches = re.findall(pattern, resp_text)
+        matches = utils.AFFECTION_TAG_RE.findall(resp_text)
 
         if matches:
-            max_change = self.config.get("max_affection_change", 5)
-            deltas = []
-            for m in matches:
-                d = int(m)
+            try:
+                max_change = self.config.get("max_affection_change", 5)
+                deltas = []
+                for m in matches:
+                    d = int(m)
+                    if max_change > 0:
+                        d = max(-max_change, min(max_change, d))
+                    deltas.append(d)
+                total_delta = sum(deltas)
                 if max_change > 0:
-                    d = max(-max_change, min(max_change, d))
-                deltas.append(d)
-            total_delta = sum(deltas)
-            if max_change > 0:
-                total_delta = max(-max_change, min(max_change, total_delta))
-            min_val = self.config.get("affection_min", -100)
-            max_val = self.config.get("affection_max", 100)
-            user_id = event.get_sender_id()
-            session_id = get_session_id(event)
-            nickname = event.get_sender_name()
-            current = await self.db.get_affection(user_id, session_id)
-            new_affection = max(min_val, min(max_val, current + total_delta))
-            await self.db.set_affection(user_id, session_id, new_affection, nickname)
-            logger.debug(f"好感度变化: {total_delta:+d}, 新值: {new_affection}")
-
-            # 从回复中移除 XML 标记（通过 completion_text setter 修改）
-            cleaned = re.sub(pattern, "", resp_text).strip()
-            response.completion_text = cleaned
+                    total_delta = max(-max_change, min(max_change, total_delta))
+                min_val = self.config.get("affection_min", -100)
+                max_val = self.config.get("affection_max", 100)
+                user_id = event.get_sender_id()
+                session_id = get_session_id(event)
+                nickname = event.get_sender_name()
+                current = await self.db.get_affection(user_id, session_id)
+                new_affection = max(min_val, min(max_val, current + total_delta))
+                await self.db.set_affection(
+                    user_id, session_id, new_affection, nickname
+                )
+                logger.debug(f"好感度变化: {total_delta:+d}, 新值: {new_affection}")
+            except Exception as e:
+                logger.error(
+                    f"[InterstitialContext] 好感度解析失败，跳过更新: {e}",
+                    exc_info=True,
+                )
+            finally:
+                # 无论好感度更新成功与否，都从回复中剥离协议标签（标签对用户不可见）
+                cleaned = utils.AFFECTION_TAG_RE.sub("", resp_text).strip()
+                if cleaned != resp_text:
+                    response.completion_text = cleaned
 
     # ==================== 管理指令 ====================
 

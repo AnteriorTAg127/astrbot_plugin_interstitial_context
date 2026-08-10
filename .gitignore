@@ -211,3 +211,6 @@ CLAUDE.md
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Reasonix 本地工具目录
+.reasonix/

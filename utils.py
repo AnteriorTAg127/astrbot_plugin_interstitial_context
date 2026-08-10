@@ -16,6 +16,21 @@ from astrbot.api import logger
 # 插件名单一来源（main.py / webapi.py 均从此引用，改名只需改一处）
 PLUGIN_NAME = "astrbot_plugin_interstitial_context"
 
+# 好感度协议标签正则：容忍标签内空白、大小写变体（严格格式 <affection>±N</affection>）
+AFFECTION_TAG_RE = re.compile(r"<affection>\s*([+-]?\d+)\s*</affection>", re.IGNORECASE)
+
+
+def strip_affection_tags(text: str) -> str:
+    """从文本中剥离好感度协议标签。
+
+    协议规定 <affection>±N</affection> 只能由 LLM 在回复中输出：on_llm_response 解析后即被移除。
+    用户在消息里伪造该标签会诱导 LLM 复读标签、并让好感度被手动刷分，因此对用户消息（含历史）
+    中的任意位置标签（包括"标签后还有文字"）一律剥离。
+    """
+    if not text:
+        return text
+    return AFFECTION_TAG_RE.sub("", text).strip()
+
 
 def safe_format(template: str, **kwargs) -> str:
     """安全格式化模板，失败时回退原文本并告警（不中断调用方）"""
