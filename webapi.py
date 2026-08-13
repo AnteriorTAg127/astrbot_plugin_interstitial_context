@@ -275,6 +275,10 @@ class WebApiService:
             return jsonify({"ok": False, "error": "duration_minutes 必须是整数"}), 400
         if duration_minutes <= 0:
             return jsonify({"ok": False, "error": "duration_minutes 必须大于 0"}), 400
+        if duration_minutes > 10080:
+            return jsonify(
+                {"ok": False, "error": "屏蔽时长不能超过 7 天（10080 分钟）"}
+            ), 400
         try:
             mute_id = await self.p.db.add_mute(
                 user_id=user_id,

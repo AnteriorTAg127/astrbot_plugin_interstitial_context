@@ -393,6 +393,10 @@ $("btn-mute-ok").addEventListener("click", async () => {
     alert("请填写完整：用户ID、会话ID、时长(>0)");
     return;
   }
+  if (duration > 10080) {
+    alert("屏蔽时长不能超过 7 天（10080 分钟）");
+    return;
+  }
   try {
     await bridge.apiPost("freeze_list/add", { user_id: userId, session_id: sessionId, duration_minutes: duration, reason });
     $("mute-modal").classList.add("hidden");

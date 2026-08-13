@@ -589,7 +589,7 @@ class AffectionDB:
                        mute_start, mute_duration_minutes, is_active
                    FROM freeze_list
                    WHERE session_id = ? AND is_active = 1
-                     AND datetime(mute_start, '+' || mute_duration_minutes || ' minutes') > ?""",
+                     AND datetime(mute_start, '+' || mute_duration_minutes || ' minutes') > datetime(?)""",
                 (session_id, now_ts),
             )
             rows = await cursor.fetchall()
@@ -608,7 +608,7 @@ class AffectionDB:
                        mute_start, mute_duration_minutes, is_active
                    FROM freeze_list
                    WHERE is_active = 1
-                     AND datetime(mute_start, '+' || mute_duration_minutes || ' minutes') > ?
+                     AND datetime(mute_start, '+' || mute_duration_minutes || ' minutes') > datetime(?)
                    ORDER BY mute_start DESC""",
                 (now_ts,),
             )
@@ -628,7 +628,7 @@ class AffectionDB:
                        mute_start, mute_duration_minutes, is_active
                    FROM freeze_list
                    WHERE user_id = ? AND session_id = ? AND is_active = 1
-                     AND datetime(mute_start, '+' || mute_duration_minutes || ' minutes') > ?
+                     AND datetime(mute_start, '+' || mute_duration_minutes || ' minutes') > datetime(?)
                    LIMIT 1""",
                 (user_id, session_id, now_ts),
             )
