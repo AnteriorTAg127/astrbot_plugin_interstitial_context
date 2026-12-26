@@ -2,6 +2,7 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, register
+from astrbot.core.message.components import Plain
 
 from . import utils
 from .commands import CommandService
@@ -31,21 +32,31 @@ class InterstitialContextPlugin(Star):
         """插件加载完成后初始化数据库并迁移旧数据"""
         await self.db.init_db()
         await self.db.migrate_from_kv(self.get_kv_data, self.delete_kv_data)
-        # 根据开关动态卸载 LLM 工具，使关闭后对 LLM 完全不可见
-        try:
-            tool_mgr = self.context.get_llm_tool_manager()
-            if not self.config.get("enable_mute", True):
-                tool_mgr.remove_func("mute_user")
-                logger.info(
-                    "[InterstitialContext] enable_mute=false，已卸载 mute_user 工具"
+
+    @filter.on_plugin_loaded()
+    async def sync_llm_tool_switches(self, metadata):
+        """工具注册后按配置开关持久化停用 LLM 工具（v4.30.5 异步 API）"""
+        if metadata.module_path != self.__class__.__module__:
+            return
+        for tool_name, config_key in (
+            ("mute_user", "enable_mute"),
+            ("bind_relationship", "enable_relationship"),
+        ):
+            if self.config.get(config_key, True):
+                continue
+            try:
+                if await self.context.deactivate_llm_tool_async(tool_name):
+                    logger.info(
+                        f"[InterstitialContext] {config_key}=false，已停用 {tool_name} 工具"
+                    )
+                else:
+                    logger.warning(
+                        f"[InterstitialContext] {config_key}=false，但未找到 {tool_name} 工具"
+                    )
+            except Exception as e:
+                logger.warning(
+                    f"[InterstitialContext] 停用 {tool_name} 工具失败: {e}"
                 )
-            if not self.config.get("enable_relationship", True):
-                tool_mgr.remove_func("bind_relationship")
-                logger.info(
-                    "[InterstitialContext] enable_relationship=false，已卸载 bind_relationship 工具"
-                )
-        except Exception as e:
-            logger.warning(f"[InterstitialContext] 动态卸载 LLM 工具失败: {e}")
 
     @filter.on_llm_request()
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
@@ -55,7 +66,16 @@ class InterstitialContextPlugin(Star):
     @filter.on_llm_response()
     async def on_llm_response(self, event: AstrMessageEvent, response: LLMResponse):
         """LLM 回复后解析好感度变化"""
-        resp_text = response.completion_text or ""
+        plain_comps = (
+            [comp for comp in response.result_chain.chain if isinstance(comp, Plain)]
+            if response.result_chain is not None
+            else []
+        )
+        resp_text = (
+            " ".join(comp.text for comp in plain_comps)
+            if plain_comps
+            else (response.completion_text or "")
+        )
         matches = utils.AFFECTION_TAG_RE.findall(resp_text)
 
         if matches:
@@ -90,7 +110,11 @@ class InterstitialContextPlugin(Star):
                 # 无论好感度更新成功与否，都从回复中剥离协议标签（标签对用户不可见）
                 cleaned = utils.AFFECTION_TAG_RE.sub("", resp_text).strip()
                 if cleaned != resp_text:
-                    response.completion_text = cleaned
+                    if plain_comps:
+                        for comp in plain_comps:
+                            comp.text = utils.AFFECTION_TAG_RE.sub("", comp.text).strip()
+                    else:
+                        response.completion_text = cleaned
 
     # ==================== 管理指令 ====================
 

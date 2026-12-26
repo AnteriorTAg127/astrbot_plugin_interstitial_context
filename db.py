@@ -9,6 +9,7 @@ from pathlib import Path
 import aiosqlite
 
 from astrbot.api import logger
+from astrbot.core.storage import sp
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 # 数据库文件路径
@@ -323,46 +324,27 @@ class AffectionDB:
             logger.info("[AffectionDB] KV 迁移已完成（标记文件存在），跳过")
             return
 
-        import json
-
-        main_db_path = Path(get_astrbot_data_path()) / "data_v4.db"
-        if not main_db_path.exists():
-            logger.info("[AffectionDB] 未找到主数据库，跳过迁移")
-            return
-
         plugin_id = "anteriortag127/astrbot_plugin_interstitial_context"
 
         affection_data = {}
         keys_to_delete = []
 
-        async with aiosqlite.connect(str(main_db_path)) as conn:
-            conn.row_factory = aiosqlite.Row
+        # 通过 shared_preferences 读取，确保写队列已 flush 且不绕过缓存/表结构
+        rows = await sp.range_get_async("plugin", plugin_id)
+        for row in rows:
+            key = row.key
+            if not (key.startswith("affection:") or key.startswith("last_active:")):
+                continue
 
-            cursor = await conn.execute(
-                "SELECT key, value FROM preferences WHERE scope = ? AND scope_id = ? AND key LIKE 'affection:%'",
-                ("plugin", plugin_id),
+            value_obj = row.value
+            actual_value = (
+                value_obj.get("val", value_obj)
+                if isinstance(value_obj, dict)
+                else value_obj
             )
-            affection_rows = await cursor.fetchall()
+            keys_to_delete.append(key)
 
-            for row in affection_rows:
-                key = row["key"]
-                raw_value = row["value"]
-                keys_to_delete.append(key)
-
-                try:
-                    value_obj = (
-                        json.loads(raw_value)
-                        if isinstance(raw_value, str)
-                        else raw_value
-                    )
-                    actual_value = (
-                        value_obj.get("val", value_obj)
-                        if isinstance(value_obj, dict)
-                        else value_obj
-                    )
-                except (json.JSONDecodeError, TypeError):
-                    actual_value = raw_value
-
+            if key.startswith("affection:"):
                 parts = key[len("affection:") :]
                 # 私聊: affection:private:{user_id} -> session_id="private:{user_id}", user_id={user_id}
                 # 群聊: affection:{group_id}:{user_id} -> session_id={group_id}, user_id={user_id}
@@ -386,32 +368,7 @@ class AffectionDB:
                     continue
 
                 affection_data[(user_id, session_id)] = {"affection": affection_val}
-
-            cursor = await conn.execute(
-                "SELECT key, value FROM preferences WHERE scope = ? AND scope_id = ? AND key LIKE 'last_active:%'",
-                ("plugin", plugin_id),
-            )
-            last_active_rows = await cursor.fetchall()
-
-            for row in last_active_rows:
-                key = row["key"]
-                raw_value = row["value"]
-                keys_to_delete.append(key)
-
-                try:
-                    value_obj = (
-                        json.loads(raw_value)
-                        if isinstance(raw_value, str)
-                        else raw_value
-                    )
-                    actual_value = (
-                        value_obj.get("val", value_obj)
-                        if isinstance(value_obj, dict)
-                        else value_obj
-                    )
-                except (json.JSONDecodeError, TypeError):
-                    actual_value = raw_value
-
+            else:
                 parts = key[len("last_active:") :]
                 if parts.startswith("private:"):
                     user_id = parts[len("private:") :]
