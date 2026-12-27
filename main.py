@@ -12,6 +12,12 @@ from .tools import ToolService
 from .utils import PLUGIN_NAME, get_session_id
 from .webapi import WebApiService
 
+# Config switch -> LLM tool name owned by this plugin.
+LLM_TOOL_SWITCHES = (
+    ("mute_user", "enable_mute"),
+    ("bind_relationship", "enable_relationship"),
+)
+
 
 @register(PLUGIN_NAME, "AnteriorTAg127", "轻量上下文注入插件", "1.5.6")
 class InterstitialContextPlugin(Star):
@@ -27,35 +33,43 @@ class InterstitialContextPlugin(Star):
         self.webapi = WebApiService(self)
         self.webapi.register()
 
-    @filter.on_astrbot_loaded()
-    async def on_loaded(self):
-        """插件加载完成后初始化数据库并迁移旧数据"""
-        await self.db.init_db()
-        await self.db.migrate_from_kv(self.get_kv_data, self.delete_kv_data)
-
     @filter.on_plugin_loaded()
     async def sync_llm_tool_switches(self, metadata):
-        """工具注册后按配置开关持久化停用 LLM 工具（v4.30.5 异步 API）"""
+        """Sync config switches to persistent LLM tool state after tool registration.
+
+        AstrBot v4.30.5 snapshots global_resource_settings at the beginning of
+        load() and re-applies it at the end. Reconciling here, after tools are
+        registered and bound, ensures both off -> on and on -> off are persisted
+        before the next load/reload, including the same-process reload path.
+        """
         if metadata.module_path != self.__class__.__module__:
             return
-        for tool_name, config_key in (
-            ("mute_user", "enable_mute"),
-            ("bind_relationship", "enable_relationship"),
-        ):
-            if self.config.get(config_key, True):
-                continue
+        await self._sync_llm_tool_switches()
+
+    async def _sync_llm_tool_switches(self):
+        """Apply each config switch to its registered LLM tool."""
+        for tool_name, config_key in LLM_TOOL_SWITCHES:
+            enabled = bool(self.config.get(config_key, True))
             try:
-                if await self.context.deactivate_llm_tool_async(tool_name):
+                if enabled:
+                    ok = await self.context.activate_llm_tool_async(tool_name)
+                    action = "enabled"
+                else:
+                    ok = await self.context.deactivate_llm_tool_async(tool_name)
+                    action = "disabled"
+                if ok:
                     logger.info(
-                        f"[InterstitialContext] {config_key}=false，已停用 {tool_name} 工具"
+                        f"[InterstitialContext] {config_key}={str(enabled).lower()}: "
+                        f"{action} {tool_name} tool"
                     )
                 else:
                     logger.warning(
-                        f"[InterstitialContext] {config_key}=false，但未找到 {tool_name} 工具"
+                        f"[InterstitialContext] {config_key}={str(enabled).lower()}: "
+                        f"{tool_name} tool not found"
                     )
             except Exception as e:
                 logger.warning(
-                    f"[InterstitialContext] 停用 {tool_name} 工具失败: {e}"
+                    f"[InterstitialContext] failed to sync {tool_name} tool state: {e}"
                 )
 
     @filter.on_llm_request()
@@ -112,7 +126,9 @@ class InterstitialContextPlugin(Star):
                 if cleaned != resp_text:
                     if plain_comps:
                         for comp in plain_comps:
-                            comp.text = utils.AFFECTION_TAG_RE.sub("", comp.text).strip()
+                            comp.text = utils.AFFECTION_TAG_RE.sub(
+                                "", comp.text
+                            ).strip()
                     else:
                         response.completion_text = cleaned
 

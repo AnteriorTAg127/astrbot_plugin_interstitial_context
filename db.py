@@ -4,6 +4,7 @@
 管理用户好感度、昵称、最后活跃时间等数据的持久化存储。
 """
 
+from datetime import UTC
 from pathlib import Path
 
 import aiosqlite
@@ -487,9 +488,9 @@ class AffectionDB:
         避免重复调用产生多条活跃记录导致管理面板重复展示与 remove_mute(id) 漏清。
         """
         await self._ensure_initialized()
-        from datetime import datetime, timezone
+        from datetime import datetime
 
-        mute_start = datetime.now(timezone.utc).isoformat()
+        mute_start = datetime.now(UTC).isoformat()
         async with aiosqlite.connect(self._db_path) as conn:
             existing_cursor = await conn.execute(
                 "SELECT id FROM freeze_list WHERE user_id = ? AND session_id = ? AND is_active = 1",
@@ -536,9 +537,9 @@ class AffectionDB:
     async def get_active_mutes_by_session(self, session_id: str) -> list[dict]:
         """获取某会话中仍有效的屏蔽记录（is_active=1 且未过期）"""
         await self._ensure_initialized()
-        from datetime import datetime, timezone
+        from datetime import datetime
 
-        now_ts = datetime.now(timezone.utc).isoformat()
+        now_ts = datetime.now(UTC).isoformat()
         async with aiosqlite.connect(self._db_path) as conn:
             conn.row_factory = aiosqlite.Row
             cursor = await conn.execute(
@@ -555,9 +556,9 @@ class AffectionDB:
     async def list_all_active_mutes(self) -> list[dict]:
         """获取所有仍有效的屏蔽记录（is_active=1 且未过期），用于管理面板"""
         await self._ensure_initialized()
-        from datetime import datetime, timezone
+        from datetime import datetime
 
-        now_ts = datetime.now(timezone.utc).isoformat()
+        now_ts = datetime.now(UTC).isoformat()
         async with aiosqlite.connect(self._db_path) as conn:
             conn.row_factory = aiosqlite.Row
             cursor = await conn.execute(
@@ -575,9 +576,9 @@ class AffectionDB:
     async def check_muted(self, user_id: str, session_id: str) -> dict | None:
         """检查指定用户是否被屏蔽，返回记录 dict 或 None"""
         await self._ensure_initialized()
-        from datetime import datetime, timezone
+        from datetime import datetime
 
-        now_ts = datetime.now(timezone.utc).isoformat()
+        now_ts = datetime.now(UTC).isoformat()
         async with aiosqlite.connect(self._db_path) as conn:
             conn.row_factory = aiosqlite.Row
             cursor = await conn.execute(
@@ -603,9 +604,9 @@ class AffectionDB:
         （原绑定者与绑定时间不被覆盖）；新建时写入传入的 bound_by 与当前时间。
         """
         await self._ensure_initialized()
-        from datetime import datetime, timezone
+        from datetime import datetime
 
-        bound_at = datetime.now(timezone.utc).isoformat()
+        bound_at = datetime.now(UTC).isoformat()
         async with aiosqlite.connect(self._db_path) as conn:
             await conn.execute(
                 """INSERT INTO relationship (user_id, relation_type, relation_desc, bound_by, bound_at)
