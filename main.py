@@ -41,10 +41,17 @@ class InterstitialContextPlugin(Star):
         load() and re-applies it at the end. Reconciling here, after tools are
         registered and bound, ensures both off -> on and on -> off are persisted
         before the next load/reload, including the same-process reload path.
+        It also migrates legacy plugin KV data into SQLite on startup.
         """
         if metadata.module_path != self.__class__.__module__:
             return
+        await self._migrate_legacy_kv()
         await self._sync_llm_tool_switches()
+
+    async def _migrate_legacy_kv(self):
+        """Initialize SQLite and import legacy plugin KV data once on startup."""
+        await self.db.init_db()
+        await self.db.migrate_from_kv(self.get_kv_data, self.delete_kv_data)
 
     async def _sync_llm_tool_switches(self):
         """Apply each config switch to its registered LLM tool."""

@@ -10,7 +10,7 @@ from pathlib import Path
 import aiosqlite
 
 from astrbot.api import logger
-from astrbot.core.storage import sp
+from astrbot.core import sp
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
 # 数据库文件路径

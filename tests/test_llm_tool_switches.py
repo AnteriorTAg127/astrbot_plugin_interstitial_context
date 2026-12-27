@@ -82,16 +82,29 @@ def _apply_host_snapshot(tool_mgr: FunctionToolManager, settings: dict) -> None:
             tool.active = scoped["enabled"]
 
 
+async def _noop_async(self):
+    return None
+
+
 def _make_plugin(config: dict, tool_mgr: FunctionToolManager, star_map_: dict):
     plugin = object.__new__(InterstitialContextPlugin)
     plugin.config = FakeConfig(config)
     plugin.context = FakeContext(tool_mgr, star_map_)
+    from data.plugins.astrbot_plugin_interstitial_context.db import AffectionDB
+
+    plugin.db = AffectionDB()
     return plugin
 
 
 @pytest.fixture
-async def host_state():
+async def host_state(tmp_path, monkeypatch):
     """Isolated tool manager plus a real sp-backed settings scope."""
+    from data.plugins.astrbot_plugin_interstitial_context import db as db_module
+
+    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "affection.db")
+    monkeypatch.setattr(
+        InterstitialContextPlugin, "_migrate_legacy_kv", _noop_async
+    )
     await sp.clear_async(SETTINGS_SCOPE, "global")
     original = star_map.get(MODULE_PATH)
     metadata = StarMetadata(
