@@ -319,11 +319,21 @@ class AffectionDB:
         """
         await self._ensure_initialized()
 
-        # 迁移完成标记：成功后写标记文件，重启后直接跳过，避免重复迁移覆盖期间新写入的数据
+        # 迁移完成标记：成功后在事务内写标记表，重启后直接跳过，避免重复迁移覆盖期间新写入的数据。
+        # 兼容历史版本遗留的 kv_migration_done 标记文件。
         marker_path = Path(self._db_path).parent / "kv_migration_done"
         if marker_path.exists():
             logger.info("[AffectionDB] KV 迁移已完成（标记文件存在），跳过")
             return
+        async with aiosqlite.connect(self._db_path) as conn:
+            cursor = await conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kv_migration_done'"
+            )
+            if await cursor.fetchone():
+                cursor = await conn.execute("SELECT 1 FROM kv_migration_done")
+                if await cursor.fetchone():
+                    logger.info("[AffectionDB] KV 迁移已完成（标记表存在），跳过")
+                    return
 
         plugin_id = "anteriortag127/astrbot_plugin_interstitial_context"
 
@@ -392,20 +402,33 @@ class AffectionDB:
                         "last_active": time_val,
                     }
 
-        if not affection_data:
-            logger.info("[AffectionDB] 无 KV 数据需要迁移")
-            return
-
         async with aiosqlite.connect(self._db_path) as conn:
-            for (user_id, session_id), data in affection_data.items():
-                await conn.execute(
-                    """INSERT INTO affection (user_id, session_id, nickname, affection, last_active)
-                       VALUES (?, ?, '', ?, ?)
-                       ON CONFLICT(user_id, session_id) DO UPDATE SET
-                           affection = excluded.affection,
-                           last_active = COALESCE(excluded.last_active, last_active)""",
-                    (user_id, session_id, data["affection"], data.get("last_active")),
-                )
+            if affection_data:
+                for (user_id, session_id), data in affection_data.items():
+                    await conn.execute(
+                        """INSERT INTO affection (user_id, session_id, nickname, affection, last_active)
+                           VALUES (?, ?, '', ?, ?)
+                           ON CONFLICT(user_id, session_id) DO UPDATE SET
+                               affection = excluded.affection,
+                               last_active = COALESCE(excluded.last_active, last_active)""",
+                        (
+                            user_id,
+                            session_id,
+                            data["affection"],
+                            data.get("last_active"),
+                        ),
+                    )
+            # Commit imported rows and the completion marker in one transaction:
+            # a crash before commit leaves no marker so migration retries cleanly,
+            # and a crash after commit cannot re-import stale KV over new SQLite rows.
+            await conn.execute(
+                """CREATE TABLE IF NOT EXISTS kv_migration_done (
+                    id INTEGER PRIMARY KEY CHECK (id = 1)
+                )"""
+            )
+            await conn.execute(
+                "INSERT OR IGNORE INTO kv_migration_done (id) VALUES (1)"
+            )
             await conn.commit()
 
         for key in keys_to_delete:
@@ -416,10 +439,6 @@ class AffectionDB:
 
         migrated_count = len(affection_data)
         logger.info(f"[AffectionDB] KV 迁移完成，共迁移 {migrated_count} 条记录")
-        try:
-            marker_path.touch()
-        except OSError as e:
-            logger.warning(f"[AffectionDB] 写入迁移标记文件失败: {e}")
 
     async def upsert_session_name(self, session_id: str, session_name: str):
         """更新会话名称（群名），不存在则插入"""
