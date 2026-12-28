@@ -9,6 +9,7 @@ import aiosqlite
 import pytest
 
 from astrbot.core import sp
+from conftest import find_astrbot_git_repo
 from data.plugins.astrbot_plugin_interstitial_context import db as db_module
 from data.plugins.astrbot_plugin_interstitial_context.main import (
     InterstitialContextPlugin,
@@ -21,27 +22,21 @@ TESTS_DIR = Path(__file__).resolve().parent
 PLUGIN_DIR = TESTS_DIR.parent
 
 
-def _find_astrbot_repo():
-    """Locate the AstrBot checkout above this plugin in any supported layout."""
-    for parent in PLUGIN_DIR.parents:
-        if (parent / "astrbot/core/__init__.py").is_file():
-            try:
-                if subprocess.check_output(
-                    ["git", "-C", str(parent), "rev-parse", "--show-toplevel"],
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                ).strip():
-                    return Path(parent)
-            except (OSError, subprocess.CalledProcessError):
-                continue
-    pytest.skip("No AstrBot git checkout found for release-tag comparison")
+def _legacy_kv_keys(scope: str, scope_id: str) -> set[str]:
+    """Read preference keys via raw SQL (compatible with AstrBot 4.28–4.30.5)."""
+    with sqlite3.connect(sp.db_helper.db_path) as conn:
+        cursor = conn.execute(
+            "SELECT key FROM preferences WHERE scope = ? AND scope_id = ?",
+            (scope, scope_id),
+        )
+        return {row[0] for row in cursor.fetchall()}
 
 
 def _imported_names(tree: ast.Module, module_suffix: str) -> list[str]:
     """Return names imported from modules ending with ``module_suffix``."""
     return [
         alias.name
-        for node in tree.body
+        for node in ast.walk(tree)
         if isinstance(node, ast.ImportFrom)
         and node.module
         and node.module.endswith(module_suffix)
@@ -54,12 +49,22 @@ def test_package_sources_avoid_v4305_missing_core_storage():
     files = sorted(PLUGIN_DIR.rglob("*.py"))
     assert files, f"No Python sources under {PLUGIN_DIR}"
     bad = {
-        str(path.relative_to(PLUGIN_DIR)): _imported_names(ast.parse(path.read_text(encoding="utf-8")), "astrbot.core.storage")
+        str(path.relative_to(PLUGIN_DIR)): _imported_names(
+            ast.parse(path.read_text(encoding="utf-8")), "astrbot.core.storage"
+        )
         for path in files
-        if _imported_names(ast.parse(path.read_text(encoding="utf-8")), "astrbot.core.storage")
+        if _imported_names(
+            ast.parse(path.read_text(encoding="utf-8")), "astrbot.core.storage"
+        )
     }
     assert not bad, f"v4.30.5 lacks astrbot.core.storage; offending imports: {bad}"
     assert db_module.sp is sp
+
+
+def test_import_scan_detects_nested_bad_import():
+    """AST scan must catch bad imports inside functions, not just at module level."""
+    nested_import = "def f():\n    from astrbot.core.storage import sp\n"
+    assert _imported_names(ast.parse(nested_import), "astrbot.core.storage") == ["sp"]
 
 
 def test_host_core_exports_sp():
@@ -73,11 +78,13 @@ def test_host_core_exports_sp():
 
 def test_v4305_core_exports_sp():
     """Verify v4.30.5's core/__init__.py exports sp and has no core/storage.py."""
-    host_root = _find_astrbot_repo()
+    source_repo = find_astrbot_git_repo(PLUGIN_DIR)
+    if source_repo is None:
+        pytest.skip("No AstrBot git checkout with v4.30.5 tag found")
 
     def show(path: str) -> str:
         return subprocess.check_output(
-            ["git", "-C", str(host_root), "show", f"v4.30.5:{path}"],
+            ["git", "-C", str(source_repo), "show", f"v4.30.5:{path}"],
             text=True,
         )
 
@@ -242,13 +249,12 @@ async def test_corrupt_json_value_does_not_stall_migration(tmp_path, monkeypatch
             "last_active:10001:20001",
             "affection:private:30001",
         }
-        keys = await sp.keys_async("plugin", PLUGIN_ID)
-        assert set(keys) == {"bad_row", "other_key"}
+        assert _legacy_kv_keys("plugin", PLUGIN_ID) == {"bad_row", "other_key"}
 
         # A second startup must short-circuit on the marker without touching bad_row.
         await db.migrate_from_kv(None, delete_kv)
         assert len(deleted) == 3
-        assert set(await sp.keys_async("plugin", PLUGIN_ID)) == {"bad_row", "other_key"}
+        assert _legacy_kv_keys("plugin", PLUGIN_ID) == {"bad_row", "other_key"}
     finally:
         await sp.clear_async("plugin", PLUGIN_ID)
         await sp.flush()
@@ -320,7 +326,7 @@ async def test_corrupt_json_startup_hook_still_syncs_tools(tmp_path, monkeypatch
         async with aiosqlite.connect(db_path) as conn:
             cursor = await conn.execute("SELECT 1 FROM kv_migration_done")
             assert await cursor.fetchone() == (1,)
-        assert set(await sp.keys_async("plugin", PLUGIN_ID)) == {"bad_row"}
+        assert _legacy_kv_keys("plugin", PLUGIN_ID) == {"bad_row"}
         settings = await sp.range_get_async(RESOURCE_SCOPE, "global")
         tool_states = {
             row.key: row.value["val"]["enabled"]

@@ -49,7 +49,7 @@
 | `mute_user` | LLM 自主屏蔽指定用户一段时间 | 调用者好感度 < `mute_affection_threshold`（默认 -50） |
 | `bind_relationship` | LLM 自主与用户绑定关系 | 被绑定用户好感度 ≥ `relationship_min_affection`（默认 30） |
 
-两个工具均可通过 `enable_mute` / `enable_relationship` 独立开关控制，关闭后从 LLM 工具列表中卸载，对 LLM 完全不可见。
+两个工具均可通过 `enable_mute` / `enable_relationship` 独立开关控制：关闭后通过 `deactivate_llm_tool_async` 将工具标记为停用（`active=False`，不出现在 LLM 工具列表中），工具本身仍保留在宿主注册表中，重新开启即可恢复。
 
 ## 配置
 
