@@ -32,6 +32,36 @@ def strip_affection_tags(text: str) -> str:
     return AFFECTION_TAG_RE.sub("", text).strip()
 
 
+def strip_affection_tags_from_content(content) -> tuple[object, bool]:
+    """Strip <affection> tags from a chat message's content (string or OpenAI parts).
+
+    Returns:
+        (content, changed): the possibly new content object and whether any tag
+        was removed. Input is left untouched when no tag is present.
+    """
+    if isinstance(content, str):
+        cleaned = strip_affection_tags(content)
+        return cleaned, cleaned != content
+
+    if not isinstance(content, list):
+        return content, False
+
+    changed = False
+    new_content = []
+    for item in content:
+        if (
+            isinstance(item, dict)
+            and item.get("type") == "text"
+            and isinstance(item.get("text"), str)
+        ):
+            cleaned = strip_affection_tags(item["text"])
+            if cleaned != item["text"]:
+                item = {**item, "text": cleaned}
+                changed = True
+        new_content.append(item)
+    return (new_content if changed else content), changed
+
+
 def safe_format(template: str, **kwargs) -> str:
     """安全格式化模板，失败时回退原文本并告警（不中断调用方）"""
     try:

@@ -2,6 +2,7 @@ from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, register
+from astrbot.core.message.components import Plain
 
 from . import utils
 from .commands import CommandService
@@ -10,6 +11,12 @@ from .injector import Injector
 from .tools import ToolService
 from .utils import PLUGIN_NAME, get_session_id
 from .webapi import WebApiService
+
+# Config switch -> LLM tool name owned by this plugin.
+LLM_TOOL_SWITCHES = (
+    ("mute_user", "enable_mute"),
+    ("bind_relationship", "enable_relationship"),
+)
 
 
 @register(PLUGIN_NAME, "AnteriorTAg127", "轻量上下文注入插件", "1.5.6")
@@ -26,26 +33,57 @@ class InterstitialContextPlugin(Star):
         self.webapi = WebApiService(self)
         self.webapi.register()
 
-    @filter.on_astrbot_loaded()
-    async def on_loaded(self):
-        """插件加载完成后初始化数据库并迁移旧数据"""
-        await self.db.init_db()
-        await self.db.migrate_from_kv(self.get_kv_data, self.delete_kv_data)
-        # 根据开关动态卸载 LLM 工具，使关闭后对 LLM 完全不可见
+    @filter.on_plugin_loaded()
+    async def sync_llm_tool_switches(self, metadata):
+        """Sync config switches to persistent LLM tool state after tool registration.
+
+        AstrBot v4.30.5 snapshots global_resource_settings at the beginning of
+        load() and re-applies it at the end. Reconciling here, after tools are
+        registered and bound, ensures both off -> on and on -> off are persisted
+        before the next load/reload, including the same-process reload path.
+        It also migrates legacy plugin KV data into SQLite on startup.
+        """
+        if metadata.module_path != self.__class__.__module__:
+            return
+        await self._migrate_legacy_kv()
+        await self._sync_llm_tool_switches()
+
+    async def _migrate_legacy_kv(self):
+        """Initialize SQLite and import legacy plugin KV data once on startup."""
         try:
-            tool_mgr = self.context.get_llm_tool_manager()
-            if not self.config.get("enable_mute", True):
-                tool_mgr.remove_func("mute_user")
-                logger.info(
-                    "[InterstitialContext] enable_mute=false，已卸载 mute_user 工具"
-                )
-            if not self.config.get("enable_relationship", True):
-                tool_mgr.remove_func("bind_relationship")
-                logger.info(
-                    "[InterstitialContext] enable_relationship=false，已卸载 bind_relationship 工具"
-                )
+            await self.db.init_db()
+            await self.db.migrate_from_kv(self.get_kv_data, self.delete_kv_data)
         except Exception as e:
-            logger.warning(f"[InterstitialContext] 动态卸载 LLM 工具失败: {e}")
+            logger.warning(
+                f"[InterstitialContext] legacy KV migration failed: {e}",
+                exc_info=True,
+            )
+
+    async def _sync_llm_tool_switches(self):
+        """Apply each config switch to its registered LLM tool."""
+        for tool_name, config_key in LLM_TOOL_SWITCHES:
+            enabled = bool(self.config.get(config_key, True))
+            try:
+                if enabled:
+                    ok = await self.context.activate_llm_tool_async(tool_name)
+                    action = "enabled"
+                else:
+                    ok = await self.context.deactivate_llm_tool_async(tool_name)
+                    action = "disabled"
+                if ok:
+                    logger.info(
+                        f"[InterstitialContext] {config_key}={str(enabled).lower()}: "
+                        f"{action} {tool_name} tool"
+                    )
+                else:
+                    logger.warning(
+                        f"[InterstitialContext] {config_key}={str(enabled).lower()}: "
+                        f"{tool_name} tool not found"
+                    )
+            except Exception as e:
+                logger.warning(
+                    f"[InterstitialContext] failed to sync {tool_name} tool state: {e}"
+                )
 
     @filter.on_llm_request()
     async def on_llm_request(self, event: AstrMessageEvent, req: ProviderRequest):
@@ -55,7 +93,16 @@ class InterstitialContextPlugin(Star):
     @filter.on_llm_response()
     async def on_llm_response(self, event: AstrMessageEvent, response: LLMResponse):
         """LLM 回复后解析好感度变化"""
-        resp_text = response.completion_text or ""
+        plain_comps = (
+            [comp for comp in response.result_chain.chain if isinstance(comp, Plain)]
+            if response.result_chain is not None
+            else []
+        )
+        resp_text = (
+            " ".join(comp.text for comp in plain_comps)
+            if plain_comps
+            else (response.completion_text or "")
+        )
         matches = utils.AFFECTION_TAG_RE.findall(resp_text)
 
         if matches:
@@ -90,7 +137,13 @@ class InterstitialContextPlugin(Star):
                 # 无论好感度更新成功与否，都从回复中剥离协议标签（标签对用户不可见）
                 cleaned = utils.AFFECTION_TAG_RE.sub("", resp_text).strip()
                 if cleaned != resp_text:
-                    response.completion_text = cleaned
+                    if plain_comps:
+                        for comp in plain_comps:
+                            comp.text = utils.AFFECTION_TAG_RE.sub(
+                                "", comp.text
+                            ).strip()
+                    else:
+                        response.completion_text = cleaned
 
     # ==================== 管理指令 ====================
 

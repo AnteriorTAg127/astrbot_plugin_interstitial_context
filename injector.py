@@ -5,6 +5,7 @@ v1.5.4 模块拆分：从 main.py 迁出的 on_llm_request 主体与注入相关
 commands 通过 check_rate_limit/get_group_name 访问共享能力。
 """
 
+import asyncio
 from datetime import datetime
 
 from astrbot.api import logger
@@ -27,30 +28,31 @@ class Injector:
         self._history_len = {}  # {cache_key: (上一次 len(req.contexts), 记录时间)}，压缩检测的门①
         self._group_name_cache = {}  # {group_id: (群名, 获取时间)}，群名 TTL 缓存
         self._last_cache_cleanup = datetime.now()  # 上次缓存清理时间
+        # Serialize decay + last_active refresh per (user_id, session_id) so
+        # concurrent LLM requests cannot double-apply decay.
+        self._decay_locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     def _strip_user_affection_tags(self, req):
-        """从当前用户消息（req.prompt）与历史 user 消息（req.contexts）中剥离 <affection> 标签。
+        """从当前用户消息（req.prompt）与历史消息（req.contexts）中剥离 <affection> 标签。
 
-        只处理 role=user 的文本；注入文本（extra_user_content_parts）与 system_prompt 不含
-        该标签，不受影响。剥离只改本次请求的文本内容，不影响持久化历史。
+        只处理 role=user 与 role=assistant 的文本；注入文本
+        （extra_user_content_parts）与 system_prompt 不含该标签，不受影响。
+        历史 assistant 消息中残留的标签会诱导 LLM 复读并让 on_llm_response 刷分，
+        因此一并剥离；剥离只改本次请求的文本内容，不影响持久化历史。
         """
         if getattr(req, "prompt", None):
             req.prompt = utils.strip_affection_tags(req.prompt)
         contexts = req.contexts if isinstance(req.contexts, list) else []
         for ctx in contexts:
-            if not isinstance(ctx, dict) or ctx.get("role") != "user":
+            if not isinstance(ctx, dict) or ctx.get("role") not in (
+                "user",
+                "assistant",
+            ):
                 continue
             content = ctx.get("content")
-            if isinstance(content, str):
-                ctx["content"] = utils.strip_affection_tags(content)
-            elif isinstance(content, list):
-                for item in content:
-                    if (
-                        isinstance(item, dict)
-                        and item.get("type") == "text"
-                        and isinstance(item.get("text"), str)
-                    ):
-                        item["text"] = utils.strip_affection_tags(item["text"])
+            cleaned, changed = utils.strip_affection_tags_from_content(content)
+            if changed:
+                ctx["content"] = cleaned
 
     def check_rate_limit(self, group_id: str) -> bool:
         """查看指令速率限制（/好感度 查看 使用）"""
@@ -183,6 +185,26 @@ class Injector:
             user_id, session_id, datetime.now().isoformat(), affection_initial
         )
 
+    async def _apply_decay_and_activity(self, user_id: str, session_id: str) -> int:
+        """Serialize decay computation and last_active refresh for one user/session.
+
+        Args:
+            user_id: Sender identifier.
+            session_id: Conversation scope identifier.
+
+        Returns:
+            Affection value after decay.
+        """
+        key = (user_id, session_id)
+        lock = self._decay_locks.get(key)
+        if lock is None:
+            lock = self._decay_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            affection = await self._calculate_decay(user_id, session_id)
+            # 2. 更新最后活跃时间（无论是否回复都更新，避免衰减持续累积）
+            await self._update_last_active(user_id, session_id)
+            return affection
+
     async def process(self, event, req):
         """LLM 请求前注入上下文"""
         self._cleanup_caches()
@@ -229,11 +251,8 @@ class Injector:
                 user_id, session_id, nickname, affection_initial
             )
 
-        # 1. 计算好感度衰减
-        affection = await self._calculate_decay(user_id, session_id)
-
-        # 2. 更新最后活跃时间（无论是否回复都更新，避免衰减持续累积）
-        await self._update_last_active(user_id, session_id)
+        # 1 & 2. Decay and last_active refresh as one serialized step
+        affection = await self._apply_decay_and_activity(user_id, session_id)
 
         # 3. 回复概率判定（低于激活阈值时按概率不回复；语气冷淡感由等级模板表达）
         activation_threshold = self.p.config.get("activation_threshold", 0)

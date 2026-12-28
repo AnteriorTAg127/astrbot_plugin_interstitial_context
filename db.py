@@ -4,12 +4,18 @@
 管理用户好感度、昵称、最后活跃时间等数据的持久化存储。
 """
 
+from datetime import UTC
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import aiosqlite
 
 from astrbot.api import logger
+from astrbot.core import sp
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+
+_MISSING: Any = object()
 
 # 数据库文件路径
 DB_PATH = (
@@ -301,6 +307,53 @@ class AffectionDB:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
 
+    async def _read_legacy_kv_rows(self, scope: str, scope_id: str) -> list[Any]:
+        """Read legacy KV rows, isolating corrupt JSON values per key.
+
+        ``range_get_async`` deserializes every value in the scope, so one corrupt
+        JSON row aborts the whole call. Try the whole range first (fast path), then
+        fall back to per-key reads via key enumeration when deserialization fails.
+        """
+        try:
+            return await sp.range_get_async(scope, scope_id)
+        except (ValueError, TypeError) as e:
+            logger.warning(
+                f"[AffectionDB] 批量读取 KV 失败，改为逐键读取以隔离坏值: {e}"
+            )
+
+        keys_async = getattr(sp, "keys_async", None)
+        if callable(keys_async):
+            keys = await keys_async(scope, scope_id)
+        else:
+            # Older hosts (4.30.5) have no keys_async and no public key-only
+            # async query. Read preference keys with a raw SQL query on the
+            # shared SQLite file so corrupt JSON values are never deserialized.
+            db_path = getattr(sp.db_helper, "db_path", None)
+            if db_path is None:
+                raise
+            await sp.flush()
+            async with aiosqlite.connect(db_path) as conn:
+                cursor = await conn.execute(
+                    "SELECT key FROM preferences WHERE scope = ? AND scope_id = ?",
+                    (scope, scope_id),
+                )
+                keys = [row[0] for row in await cursor.fetchall()]
+
+        rows = []
+        for key in keys:
+            if not (key.startswith("affection:") or key.startswith("last_active:")):
+                continue
+            try:
+                value = await sp.get_async(scope, scope_id, key, _MISSING)
+            except (ValueError, TypeError) as read_error:
+                logger.warning(
+                    f"[AffectionDB] 无法读取 KV 值 key={key}，跳过: {read_error}"
+                )
+                continue
+            if value is not _MISSING:
+                rows.append(SimpleNamespace(key=key, value=value))
+        return rows
+
     async def migrate_from_kv(self, kv_get_func, kv_delete_func):
         """从 AstrBot KV 存储（preferences 表）迁移数据到 SQLite
 
@@ -317,52 +370,39 @@ class AffectionDB:
         """
         await self._ensure_initialized()
 
-        # 迁移完成标记：成功后写标记文件，重启后直接跳过，避免重复迁移覆盖期间新写入的数据
+        # 迁移完成标记：成功后在事务内写标记表，重启后直接跳过，避免重复迁移覆盖期间新写入的数据。
+        # 兼容历史版本遗留的 kv_migration_done 标记文件。
         marker_path = Path(self._db_path).parent / "kv_migration_done"
         if marker_path.exists():
             logger.info("[AffectionDB] KV 迁移已完成（标记文件存在），跳过")
             return
-
-        import json
-
-        main_db_path = Path(get_astrbot_data_path()) / "data_v4.db"
-        if not main_db_path.exists():
-            logger.info("[AffectionDB] 未找到主数据库，跳过迁移")
-            return
+        async with aiosqlite.connect(self._db_path) as conn:
+            cursor = await conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kv_migration_done'"
+            )
+            if await cursor.fetchone():
+                cursor = await conn.execute("SELECT 1 FROM kv_migration_done")
+                if await cursor.fetchone():
+                    logger.info("[AffectionDB] KV 迁移已完成（标记表存在），跳过")
+                    return
 
         plugin_id = "anteriortag127/astrbot_plugin_interstitial_context"
 
         affection_data = {}
         keys_to_delete = []
 
-        async with aiosqlite.connect(str(main_db_path)) as conn:
-            conn.row_factory = aiosqlite.Row
-
-            cursor = await conn.execute(
-                "SELECT key, value FROM preferences WHERE scope = ? AND scope_id = ? AND key LIKE 'affection:%'",
-                ("plugin", plugin_id),
+        # 通过 shared_preferences 读取，确保写队列已 flush 且不绕过缓存/表结构。
+        # 单条损坏的 JSON 值会在 range_get_async 内部抛 JSONDecodeError，
+        # 逐键回退读取以隔离坏值，不影响其余好 key 的迁移。
+        rows = await self._read_legacy_kv_rows("plugin", plugin_id)
+        for row in rows:
+            key = row.key
+            actual_value = (
+                row.value.get("val", row.value)
+                if isinstance(row.value, dict)
+                else row.value
             )
-            affection_rows = await cursor.fetchall()
-
-            for row in affection_rows:
-                key = row["key"]
-                raw_value = row["value"]
-                keys_to_delete.append(key)
-
-                try:
-                    value_obj = (
-                        json.loads(raw_value)
-                        if isinstance(raw_value, str)
-                        else raw_value
-                    )
-                    actual_value = (
-                        value_obj.get("val", value_obj)
-                        if isinstance(value_obj, dict)
-                        else value_obj
-                    )
-                except (json.JSONDecodeError, TypeError):
-                    actual_value = raw_value
-
+            if key.startswith("affection:"):
                 parts = key[len("affection:") :]
                 # 私聊: affection:private:{user_id} -> session_id="private:{user_id}", user_id={user_id}
                 # 群聊: affection:{group_id}:{user_id} -> session_id={group_id}, user_id={user_id}
@@ -385,33 +425,9 @@ class AffectionDB:
                     )
                     continue
 
-                affection_data[(user_id, session_id)] = {"affection": affection_val}
-
-            cursor = await conn.execute(
-                "SELECT key, value FROM preferences WHERE scope = ? AND scope_id = ? AND key LIKE 'last_active:%'",
-                ("plugin", plugin_id),
-            )
-            last_active_rows = await cursor.fetchall()
-
-            for row in last_active_rows:
-                key = row["key"]
-                raw_value = row["value"]
-                keys_to_delete.append(key)
-
-                try:
-                    value_obj = (
-                        json.loads(raw_value)
-                        if isinstance(raw_value, str)
-                        else raw_value
-                    )
-                    actual_value = (
-                        value_obj.get("val", value_obj)
-                        if isinstance(value_obj, dict)
-                        else value_obj
-                    )
-                except (json.JSONDecodeError, TypeError):
-                    actual_value = raw_value
-
+                record = affection_data.setdefault((user_id, session_id), {})
+                record["affection"] = affection_val
+            else:
                 parts = key[len("last_active:") :]
                 if parts.startswith("private:"):
                     user_id = parts[len("private:") :]
@@ -424,30 +440,41 @@ class AffectionDB:
                     session_id = parts[:split_idx]
                     user_id = parts[split_idx + 1 :]
 
-                time_val = str(actual_value) if actual_value else None
+                if actual_value is None or actual_value == "":
+                    continue
+                record = affection_data.setdefault((user_id, session_id), {})
+                record["last_active"] = str(actual_value)
 
-                if (user_id, session_id) in affection_data:
-                    affection_data[(user_id, session_id)]["last_active"] = time_val
-                else:
-                    affection_data[(user_id, session_id)] = {
-                        "affection": 0,
-                        "last_active": time_val,
-                    }
-
-        if not affection_data:
-            logger.info("[AffectionDB] 无 KV 数据需要迁移")
-            return
+            # Only delete keys that were actually parsed and merged above.
+            keys_to_delete.append(key)
 
         async with aiosqlite.connect(self._db_path) as conn:
-            for (user_id, session_id), data in affection_data.items():
-                await conn.execute(
-                    """INSERT INTO affection (user_id, session_id, nickname, affection, last_active)
-                       VALUES (?, ?, '', ?, ?)
-                       ON CONFLICT(user_id, session_id) DO UPDATE SET
-                           affection = excluded.affection,
-                           last_active = COALESCE(excluded.last_active, last_active)""",
-                    (user_id, session_id, data["affection"], data.get("last_active")),
-                )
+            if affection_data:
+                for (user_id, session_id), data in affection_data.items():
+                    await conn.execute(
+                        """INSERT INTO affection (user_id, session_id, nickname, affection, last_active)
+                           VALUES (?, ?, '', ?, ?)
+                           ON CONFLICT(user_id, session_id) DO UPDATE SET
+                               affection = excluded.affection,
+                               last_active = COALESCE(excluded.last_active, last_active)""",
+                        (
+                            user_id,
+                            session_id,
+                            data.get("affection", 0),
+                            data.get("last_active"),
+                        ),
+                    )
+            # Commit imported rows and the completion marker in one transaction:
+            # a crash before commit leaves no marker so migration retries cleanly,
+            # and a crash after commit cannot re-import stale KV over new SQLite rows.
+            await conn.execute(
+                """CREATE TABLE IF NOT EXISTS kv_migration_done (
+                    id INTEGER PRIMARY KEY CHECK (id = 1)
+                )"""
+            )
+            await conn.execute(
+                "INSERT OR IGNORE INTO kv_migration_done (id) VALUES (1)"
+            )
             await conn.commit()
 
         for key in keys_to_delete:
@@ -458,10 +485,6 @@ class AffectionDB:
 
         migrated_count = len(affection_data)
         logger.info(f"[AffectionDB] KV 迁移完成，共迁移 {migrated_count} 条记录")
-        try:
-            marker_path.touch()
-        except OSError as e:
-            logger.warning(f"[AffectionDB] 写入迁移标记文件失败: {e}")
 
     async def upsert_session_name(self, session_id: str, session_name: str):
         """更新会话名称（群名），不存在则插入"""
@@ -530,9 +553,9 @@ class AffectionDB:
         避免重复调用产生多条活跃记录导致管理面板重复展示与 remove_mute(id) 漏清。
         """
         await self._ensure_initialized()
-        from datetime import datetime, timezone
+        from datetime import datetime
 
-        mute_start = datetime.now(timezone.utc).isoformat()
+        mute_start = datetime.now(UTC).isoformat()
         async with aiosqlite.connect(self._db_path) as conn:
             existing_cursor = await conn.execute(
                 "SELECT id FROM freeze_list WHERE user_id = ? AND session_id = ? AND is_active = 1",
@@ -579,9 +602,9 @@ class AffectionDB:
     async def get_active_mutes_by_session(self, session_id: str) -> list[dict]:
         """获取某会话中仍有效的屏蔽记录（is_active=1 且未过期）"""
         await self._ensure_initialized()
-        from datetime import datetime, timezone
+        from datetime import datetime
 
-        now_ts = datetime.now(timezone.utc).isoformat()
+        now_ts = datetime.now(UTC).isoformat()
         async with aiosqlite.connect(self._db_path) as conn:
             conn.row_factory = aiosqlite.Row
             cursor = await conn.execute(
@@ -598,9 +621,9 @@ class AffectionDB:
     async def list_all_active_mutes(self) -> list[dict]:
         """获取所有仍有效的屏蔽记录（is_active=1 且未过期），用于管理面板"""
         await self._ensure_initialized()
-        from datetime import datetime, timezone
+        from datetime import datetime
 
-        now_ts = datetime.now(timezone.utc).isoformat()
+        now_ts = datetime.now(UTC).isoformat()
         async with aiosqlite.connect(self._db_path) as conn:
             conn.row_factory = aiosqlite.Row
             cursor = await conn.execute(
@@ -618,9 +641,9 @@ class AffectionDB:
     async def check_muted(self, user_id: str, session_id: str) -> dict | None:
         """检查指定用户是否被屏蔽，返回记录 dict 或 None"""
         await self._ensure_initialized()
-        from datetime import datetime, timezone
+        from datetime import datetime
 
-        now_ts = datetime.now(timezone.utc).isoformat()
+        now_ts = datetime.now(UTC).isoformat()
         async with aiosqlite.connect(self._db_path) as conn:
             conn.row_factory = aiosqlite.Row
             cursor = await conn.execute(
@@ -646,9 +669,9 @@ class AffectionDB:
         （原绑定者与绑定时间不被覆盖）；新建时写入传入的 bound_by 与当前时间。
         """
         await self._ensure_initialized()
-        from datetime import datetime, timezone
+        from datetime import datetime
 
-        bound_at = datetime.now(timezone.utc).isoformat()
+        bound_at = datetime.now(UTC).isoformat()
         async with aiosqlite.connect(self._db_path) as conn:
             await conn.execute(
                 """INSERT INTO relationship (user_id, relation_type, relation_desc, bound_by, bound_at)
