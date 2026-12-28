@@ -50,8 +50,11 @@ class InterstitialContextPlugin(Star):
 
     async def _migrate_legacy_kv(self):
         """Initialize SQLite and import legacy plugin KV data once on startup."""
-        await self.db.init_db()
-        await self.db.migrate_from_kv(self.get_kv_data, self.delete_kv_data)
+        try:
+            await self.db.init_db()
+            await self.db.migrate_from_kv(self.get_kv_data, self.delete_kv_data)
+        except Exception as e:
+            logger.warning(f"[InterstitialContext] legacy KV migration failed: {e}")
 
     async def _sync_llm_tool_switches(self):
         """Apply each config switch to its registered LLM tool."""

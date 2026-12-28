@@ -353,8 +353,6 @@ class AffectionDB:
                 if isinstance(value_obj, dict)
                 else value_obj
             )
-            keys_to_delete.append(key)
-
             if key.startswith("affection:"):
                 parts = key[len("affection:") :]
                 # 私聊: affection:private:{user_id} -> session_id="private:{user_id}", user_id={user_id}
@@ -378,7 +376,8 @@ class AffectionDB:
                     )
                     continue
 
-                affection_data[(user_id, session_id)] = {"affection": affection_val}
+                record = affection_data.setdefault((user_id, session_id), {})
+                record["affection"] = affection_val
             else:
                 parts = key[len("last_active:") :]
                 if parts.startswith("private:"):
@@ -392,15 +391,13 @@ class AffectionDB:
                     session_id = parts[:split_idx]
                     user_id = parts[split_idx + 1 :]
 
-                time_val = str(actual_value) if actual_value else None
+                if actual_value is None or actual_value == "":
+                    continue
+                record = affection_data.setdefault((user_id, session_id), {})
+                record["last_active"] = str(actual_value)
 
-                if (user_id, session_id) in affection_data:
-                    affection_data[(user_id, session_id)]["last_active"] = time_val
-                else:
-                    affection_data[(user_id, session_id)] = {
-                        "affection": 0,
-                        "last_active": time_val,
-                    }
+            # Only delete keys that were actually parsed and merged above.
+            keys_to_delete.append(key)
 
         async with aiosqlite.connect(self._db_path) as conn:
             if affection_data:
@@ -414,7 +411,7 @@ class AffectionDB:
                         (
                             user_id,
                             session_id,
-                            data["affection"],
+                            data.get("affection", 0),
                             data.get("last_active"),
                         ),
                     )

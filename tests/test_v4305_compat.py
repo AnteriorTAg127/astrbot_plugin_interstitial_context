@@ -15,6 +15,50 @@ from data.plugins.astrbot_plugin_interstitial_context.main import (
 
 PLUGIN_ID = "anteriortag127/astrbot_plugin_interstitial_context"
 SETTINGS_SCOPE = "global"
+RESOURCE_SCOPE = "global_resource_settings"
+TESTS_DIR = Path(__file__).resolve().parent
+PLUGIN_DIR = TESTS_DIR.parent
+
+
+def _find_astrbot_repo():
+    """Locate the AstrBot checkout above this plugin in any supported layout."""
+    for parent in PLUGIN_DIR.parents:
+        if (parent / "astrbot/core/__init__.py").is_file():
+            try:
+                if subprocess.check_output(
+                    ["git", "-C", str(parent), "rev-parse", "--show-toplevel"],
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                ).strip():
+                    return Path(parent)
+            except (OSError, subprocess.CalledProcessError):
+                continue
+    pytest.skip("No AstrBot git checkout found for release-tag comparison")
+
+
+def _imported_names(tree: ast.Module, module_suffix: str) -> list[str]:
+    """Return names imported from modules ending with ``module_suffix``."""
+    return [
+        alias.name
+        for node in tree.body
+        if isinstance(node, ast.ImportFrom)
+        and node.module
+        and node.module.endswith(module_suffix)
+        for alias in node.names
+    ]
+
+
+def test_package_sources_avoid_v4305_missing_core_storage():
+    """Every package source and test must avoid astrbot.core.storage on v4.30.5."""
+    files = sorted(PLUGIN_DIR.rglob("*.py"))
+    assert files, f"No Python sources under {PLUGIN_DIR}"
+    bad = {
+        str(path.relative_to(PLUGIN_DIR)): _imported_names(ast.parse(path.read_text(encoding="utf-8")), "astrbot.core.storage")
+        for path in files
+        if _imported_names(ast.parse(path.read_text(encoding="utf-8")), "astrbot.core.storage")
+    }
+    assert not bad, f"v4.30.5 lacks astrbot.core.storage; offending imports: {bad}"
+    assert db_module.sp is sp
 
 
 def test_host_core_exports_sp():
@@ -26,28 +70,16 @@ def test_host_core_exports_sp():
     assert hasattr(core_sp, "range_get_async")
 
 
-def test_db_imports_sp_from_astrbot_core():
-    """db.py must avoid astrbot.core.storage, which release v4.30.5 lacks."""
-    source = Path(db_module.__file__).read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    imports = [
-        module
-        for node in tree.body
-        if isinstance(node, ast.ImportFrom)
-        for module in [node.module]
-        if module and module.endswith("storage") and "sp" in node.names
-    ]
-    assert not imports, f"db.py imports sp from {imports}"
-    assert db_module.sp is sp
-
-
 def test_v4305_core_exports_sp():
     """Verify v4.30.5's core/__init__.py exports sp and has no core/storage.py."""
-    host_root = Path(__file__).resolve().parents[5]
-    show = lambda path: subprocess.check_output(  # noqa: E731
-        ["git", "-C", str(host_root), "show", f"v4.30.5:{path}"],
-        text=True,
-    )
+    host_root = _find_astrbot_repo()
+
+    def show(path: str) -> str:
+        return subprocess.check_output(
+            ["git", "-C", str(host_root), "show", f"v4.30.5:{path}"],
+            text=True,
+        )
+
     core_init = show("astrbot/core/__init__.py")
     with pytest.raises(subprocess.CalledProcessError):
         show("astrbot/core/storage.py")
@@ -56,7 +88,10 @@ def test_v4305_core_exports_sp():
         ast.unparse(node)
         for node in ast.walk(tree)
         if isinstance(node, ast.Assign)
-        and any(isinstance(target, ast.Name) and target.id == "sp" for target in node.targets)
+        and any(
+            isinstance(target, ast.Name) and target.id == "sp"
+            for target in node.targets
+        )
     ]
     assert sp_assignments == ["sp = SharedPreferences(db_helper=db_helper)"]
     assert any(
@@ -67,13 +102,98 @@ def test_v4305_core_exports_sp():
     )
 
 
+def test_metadata_declares_minimum_astrbot_version():
+    """activate_llm_tool_async/deactivate_llm_tool_async require AstrBot 4.28+."""
+    import yaml
+
+    metadata = yaml.safe_load((PLUGIN_DIR / "metadata.yaml").read_text(encoding="utf-8"))
+    assert metadata.get("astrbot_version") == ">=4.28"
+
+
+@pytest.mark.asyncio
+async def test_migration_merges_last_active_before_affection(tmp_path, monkeypatch):
+    """Rowid order must not clobber last_active when affection rows follow it."""
+    db_path = tmp_path / "affection.db"
+    monkeypatch.setattr(db_module, "DB_PATH", db_path)
+    await sp.clear_async("plugin", PLUGIN_ID)
+    try:
+        # Legacy writer order: last_active inserted first, affection inserted later.
+        await sp.put_async(
+            "plugin",
+            PLUGIN_ID,
+            "last_active:10001:20001",
+            "2026-01-01 12:00:00",
+        )
+        await sp.put_async("plugin", PLUGIN_ID, "affection:10001:20001", 42)
+        await sp.put_async(
+            "plugin", PLUGIN_ID, "last_active:private:30001", "2026-01-02 08:00:00"
+        )
+        await sp.put_async("plugin", PLUGIN_ID, "affection:private:30001", 7)
+        await sp.put_async("plugin", PLUGIN_ID, "affection:bad_key", 5)
+        await sp.put_async("plugin", PLUGIN_ID, "affection:10001:20002", "not_an_int")
+
+        db = db_module.AffectionDB()
+        deleted = []
+
+        async def delete_kv(key):
+            deleted.append(key)
+            await sp.remove_async("plugin", PLUGIN_ID, key)
+
+        await db.migrate_from_kv(None, delete_kv)
+
+        assert await db.get_affection("20001", "10001") == 42
+        assert await db.get_affection("30001", "private:30001") == 7
+        async with aiosqlite.connect(db_path) as conn:
+            cursor = await conn.execute(
+                "SELECT affection, last_active FROM affection WHERE user_id = ? AND session_id = ?",
+                ("20001", "10001"),
+            )
+            assert await cursor.fetchone() == (42, "2026-01-01 12:00:00")
+            cursor = await conn.execute(
+                "SELECT affection, last_active FROM affection WHERE user_id = ? AND session_id = ?",
+                ("30001", "private:30001"),
+            )
+            assert await cursor.fetchone() == (7, "2026-01-02 08:00:00")
+            cursor = await conn.execute("SELECT 1 FROM kv_migration_done")
+            assert await cursor.fetchone() == (1,)
+
+        # Malformed/unparseable keys must not be deleted without migration.
+        assert set(deleted) == {
+            "last_active:10001:20001",
+            "affection:10001:20001",
+            "last_active:private:30001",
+            "affection:private:30001",
+        }
+        remaining = await sp.range_get_async("plugin", PLUGIN_ID)
+        assert {row.key for row in remaining} == {
+            "affection:bad_key",
+            "affection:10001:20002",
+        }
+    finally:
+        await sp.clear_async("plugin", PLUGIN_ID)
+        await sp.flush()
+
+
+@pytest.mark.asyncio
+async def test_migration_failure_does_not_block_startup(tmp_path, monkeypatch):
+    """A plugin-level guard keeps startup hooks alive when KV migration fails."""
+    monkeypatch.setattr(db_module, "DB_PATH", tmp_path / "affection.db")
+    plugin = object.__new__(InterstitialContextPlugin)
+    plugin.db = db_module.AffectionDB()
+
+    async def broken_migration(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(plugin.db, "init_db", broken_migration)
+    await plugin._migrate_legacy_kv()
+
+
 @pytest.mark.asyncio
 async def test_startup_hook_migrates_legacy_kv_and_preserves_tool_switches(
     tmp_path, monkeypatch
 ):
     """on_plugin_loaded must migrate legacy KV affection and still sync tools."""
     from astrbot.core.provider.func_tool_manager import FunctionToolManager
-    from astrbot.core.resource_settings import SETTINGS_SCOPE as RESOURCE_SCOPE
     from astrbot.core.resource_settings import tool_ref
     from astrbot.core.star.star import StarMetadata, star_map
     from data.plugins.astrbot_plugin_interstitial_context.main import LLM_TOOL_SWITCHES
@@ -166,6 +286,7 @@ async def test_startup_hook_migrates_legacy_kv_and_preserves_tool_switches(
     finally:
         await sp.clear_async("plugin", PLUGIN_ID)
         await sp.clear_async(RESOURCE_SCOPE, "global")
+        await sp.flush()
         if original is None:
             star_map.pop(module_path, None)
         else:

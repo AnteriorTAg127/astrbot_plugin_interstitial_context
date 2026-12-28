@@ -4,3 +4,4 @@ desc: 根据好感度和时间区间变化，向 LLM 请求注入动态上下文
 version: v1.5.6
 author: AnteriorTAg127
 repo: https://github.com/AnteriorTAg127/astrbot_plugin_interstitial_context
+astrbot_version: ">=4.28"

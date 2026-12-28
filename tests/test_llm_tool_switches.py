@@ -22,7 +22,7 @@ if str(HOST_ROOT) not in sys.path:
 from astrbot.core.provider.func_tool_manager import FunctionToolManager  # noqa: E402
 from astrbot.core.resource_settings import SETTINGS_SCOPE, tool_ref  # noqa: E402
 from astrbot.core.star.star import StarMetadata, star_map  # noqa: E402
-from astrbot.core.storage import sp  # noqa: E402
+from astrbot.core import sp  # noqa: E402
 from data.plugins.astrbot_plugin_interstitial_context.main import (  # noqa: E402
     LLM_TOOL_SWITCHES,
     InterstitialContextPlugin,
