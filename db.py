@@ -6,12 +6,16 @@
 
 from datetime import UTC
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import aiosqlite
 
 from astrbot.api import logger
 from astrbot.core import sp
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
+
+_MISSING: Any = object()
 
 # 数据库文件路径
 DB_PATH = (
@@ -303,6 +307,53 @@ class AffectionDB:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
 
+    async def _read_legacy_kv_rows(self, scope: str, scope_id: str) -> list[Any]:
+        """Read legacy KV rows, isolating corrupt JSON values per key.
+
+        ``range_get_async`` deserializes every value in the scope, so one corrupt
+        JSON row aborts the whole call. Try the whole range first (fast path), then
+        fall back to per-key reads via key enumeration when deserialization fails.
+        """
+        try:
+            return await sp.range_get_async(scope, scope_id)
+        except (ValueError, TypeError) as e:
+            logger.warning(
+                f"[AffectionDB] 批量读取 KV 失败，改为逐键读取以隔离坏值: {e}"
+            )
+
+        keys_async = getattr(sp, "keys_async", None)
+        if callable(keys_async):
+            keys = await keys_async(scope, scope_id)
+        else:
+            # Older hosts (4.30.5) have no keys_async and no public key-only
+            # async query. Read preference keys with a raw SQL query on the
+            # shared SQLite file so corrupt JSON values are never deserialized.
+            db_path = getattr(sp.db_helper, "db_path", None)
+            if db_path is None:
+                raise
+            await sp.flush()
+            async with aiosqlite.connect(db_path) as conn:
+                cursor = await conn.execute(
+                    "SELECT key FROM preferences WHERE scope = ? AND scope_id = ?",
+                    (scope, scope_id),
+                )
+                keys = [row[0] for row in await cursor.fetchall()]
+
+        rows = []
+        for key in keys:
+            if not (key.startswith("affection:") or key.startswith("last_active:")):
+                continue
+            try:
+                value = await sp.get_async(scope, scope_id, key, _MISSING)
+            except (ValueError, TypeError) as read_error:
+                logger.warning(
+                    f"[AffectionDB] 无法读取 KV 值 key={key}，跳过: {read_error}"
+                )
+                continue
+            if value is not _MISSING:
+                rows.append(SimpleNamespace(key=key, value=value))
+        return rows
+
     async def migrate_from_kv(self, kv_get_func, kv_delete_func):
         """从 AstrBot KV 存储（preferences 表）迁移数据到 SQLite
 
@@ -340,18 +391,16 @@ class AffectionDB:
         affection_data = {}
         keys_to_delete = []
 
-        # 通过 shared_preferences 读取，确保写队列已 flush 且不绕过缓存/表结构
-        rows = await sp.range_get_async("plugin", plugin_id)
+        # 通过 shared_preferences 读取，确保写队列已 flush 且不绕过缓存/表结构。
+        # 单条损坏的 JSON 值会在 range_get_async 内部抛 JSONDecodeError，
+        # 逐键回退读取以隔离坏值，不影响其余好 key 的迁移。
+        rows = await self._read_legacy_kv_rows("plugin", plugin_id)
         for row in rows:
             key = row.key
-            if not (key.startswith("affection:") or key.startswith("last_active:")):
-                continue
-
-            value_obj = row.value
             actual_value = (
-                value_obj.get("val", value_obj)
-                if isinstance(value_obj, dict)
-                else value_obj
+                row.value.get("val", row.value)
+                if isinstance(row.value, dict)
+                else row.value
             )
             if key.startswith("affection:"):
                 parts = key[len("affection:") :]

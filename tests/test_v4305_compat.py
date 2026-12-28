@@ -1,6 +1,7 @@
 """Regression tests for v4.30.5 compatibility and legacy KV -> SQLite migration."""
 
 import ast
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -186,6 +187,159 @@ async def test_migration_failure_does_not_block_startup(tmp_path, monkeypatch):
 
     monkeypatch.setattr(plugin.db, "init_db", broken_migration)
     await plugin._migrate_legacy_kv()
+
+
+@pytest.mark.asyncio
+async def test_corrupt_json_value_does_not_stall_migration(tmp_path, monkeypatch):
+    """One corrupt JSON preference must not block migrating healthy keys."""
+    db_path = tmp_path / "affection.db"
+    monkeypatch.setattr(db_module, "DB_PATH", db_path)
+    await sp.clear_async("plugin", PLUGIN_ID)
+    try:
+        await sp.put_async("plugin", PLUGIN_ID, "affection:10001:20001", 42)
+        await sp.put_async(
+            "plugin", PLUGIN_ID, "last_active:10001:20001", "2026-01-01 12:00:00"
+        )
+        await sp.put_async("plugin", PLUGIN_ID, "affection:private:30001", 7)
+        await sp.put_async("plugin", PLUGIN_ID, "other_key", "keep")
+        await sp.flush()
+
+        # Inject raw invalid JSON into preferences.value as a legacy corrupt row.
+        with sqlite3.connect(sp.db_helper.db_path) as conn:
+            conn.execute(
+                'INSERT INTO preferences (scope, scope_id, key, value, created_at, updated_at) '
+                'VALUES (?, ?, ?, ?, datetime("now"), datetime("now"))',
+                ("plugin", PLUGIN_ID, "bad_row", "{oops"),
+            )
+            conn.commit()
+        sp.invalidate_cache()
+
+        with pytest.raises(ValueError):
+            await sp.range_get_async("plugin", PLUGIN_ID)
+
+        db = db_module.AffectionDB()
+        deleted = []
+
+        async def delete_kv(key):
+            deleted.append(key)
+            await sp.remove_async("plugin", PLUGIN_ID, key)
+
+        await db.migrate_from_kv(None, delete_kv)
+
+        assert await db.get_affection("20001", "10001") == 42
+        assert await db.get_affection("30001", "private:30001") == 7
+        async with aiosqlite.connect(db_path) as conn:
+            cursor = await conn.execute(
+                "SELECT affection, last_active FROM affection "
+                "WHERE user_id = ? AND session_id = ?",
+                ("20001", "10001"),
+            )
+            assert await cursor.fetchone() == (42, "2026-01-01 12:00:00")
+            cursor = await conn.execute("SELECT 1 FROM kv_migration_done")
+            assert await cursor.fetchone() == (1,)
+        assert set(deleted) == {
+            "affection:10001:20001",
+            "last_active:10001:20001",
+            "affection:private:30001",
+        }
+        keys = await sp.keys_async("plugin", PLUGIN_ID)
+        assert set(keys) == {"bad_row", "other_key"}
+
+        # A second startup must short-circuit on the marker without touching bad_row.
+        await db.migrate_from_kv(None, delete_kv)
+        assert len(deleted) == 3
+        assert set(await sp.keys_async("plugin", PLUGIN_ID)) == {"bad_row", "other_key"}
+    finally:
+        await sp.clear_async("plugin", PLUGIN_ID)
+        await sp.flush()
+
+
+@pytest.mark.asyncio
+async def test_corrupt_json_startup_hook_still_syncs_tools(tmp_path, monkeypatch):
+    """Startup hook must sync tools and write marker even with a corrupt KV row."""
+    from astrbot.core.provider.func_tool_manager import FunctionToolManager
+    from astrbot.core.resource_settings import tool_ref
+    from astrbot.core.star.star import StarMetadata, star_map
+    from data.plugins.astrbot_plugin_interstitial_context.main import LLM_TOOL_SWITCHES
+
+    db_path = tmp_path / "affection.db"
+    monkeypatch.setattr(db_module, "DB_PATH", db_path)
+    await sp.clear_async("plugin", PLUGIN_ID)
+    await sp.clear_async(RESOURCE_SCOPE, "global")
+    module_path = InterstitialContextPlugin.__module__
+    original = star_map.get(module_path)
+    metadata = StarMetadata(
+        name="astrbot_plugin_interstitial_context",
+        author="AnteriorTAg127",
+        module_path=module_path,
+        activated=True,
+    )
+    star_map[module_path] = metadata
+
+    await sp.put_async("plugin", PLUGIN_ID, "affection:10001:20001", 42)
+    await sp.flush()
+    with sqlite3.connect(sp.db_helper.db_path) as conn:
+        conn.execute(
+            'INSERT INTO preferences (scope, scope_id, key, value, created_at, updated_at) '
+            'VALUES (?, ?, ?, ?, datetime("now"), datetime("now"))',
+            ("plugin", PLUGIN_ID, "bad_row", "{oops"),
+        )
+        conn.commit()
+    sp.invalidate_cache()
+
+    class FakeContext:
+        def __init__(self, tool_mgr):
+            self.tool_mgr = tool_mgr
+
+        async def activate_llm_tool_async(self, name):
+            return await self.tool_mgr.activate_llm_tool_async(
+                name, {module_path: metadata}
+            )
+
+        async def deactivate_llm_tool_async(self, name):
+            return await self.tool_mgr.deactivate_llm_tool_async(name)
+
+    tool_mgr = FunctionToolManager()
+    for tool_name, _ in LLM_TOOL_SWITCHES:
+        tool = tool_mgr.spec_to_func(
+            tool_name, [], "test tool", lambda *args, **kwargs: None
+        )
+        tool.handler_module_path = module_path
+        tool_mgr.func_list.append(tool)
+
+    plugin = object.__new__(InterstitialContextPlugin)
+    plugin.config = {"enable_mute": False, "enable_relationship": True}
+    plugin.context = FakeContext(tool_mgr)
+    plugin.db = db_module.AffectionDB()
+    plugin.plugin_id = PLUGIN_ID
+
+    try:
+        await plugin.sync_llm_tool_switches(metadata)
+
+        assert await plugin.db.get_affection("20001", "10001") == 42
+        async with aiosqlite.connect(db_path) as conn:
+            cursor = await conn.execute("SELECT 1 FROM kv_migration_done")
+            assert await cursor.fetchone() == (1,)
+        assert set(await sp.keys_async("plugin", PLUGIN_ID)) == {"bad_row"}
+        settings = await sp.range_get_async(RESOURCE_SCOPE, "global")
+        tool_states = {
+            row.key: row.value["val"]["enabled"]
+            for row in settings
+            if isinstance(row.value.get("val"), dict)
+            and "enabled" in row.value["val"]
+        }
+        assert tool_states == {
+            tool_ref(tool_mgr.get_func("mute_user")).key: False,
+            tool_ref(tool_mgr.get_func("bind_relationship")).key: True,
+        }
+    finally:
+        await sp.clear_async("plugin", PLUGIN_ID)
+        await sp.clear_async(RESOURCE_SCOPE, "global")
+        await sp.flush()
+        if original is None:
+            star_map.pop(module_path, None)
+        else:
+            star_map[module_path] = original
 
 
 @pytest.mark.asyncio

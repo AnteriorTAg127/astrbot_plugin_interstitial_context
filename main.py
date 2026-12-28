@@ -54,7 +54,10 @@ class InterstitialContextPlugin(Star):
             await self.db.init_db()
             await self.db.migrate_from_kv(self.get_kv_data, self.delete_kv_data)
         except Exception as e:
-            logger.warning(f"[InterstitialContext] legacy KV migration failed: {e}")
+            logger.warning(
+                f"[InterstitialContext] legacy KV migration failed: {e}",
+                exc_info=True,
+            )
 
     async def _sync_llm_tool_switches(self):
         """Apply each config switch to its registered LLM tool."""
