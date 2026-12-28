@@ -17,10 +17,27 @@ PLUGIN_DIR = TESTS_DIR.parent
 
 
 def find_astrbot_root(start: Path) -> Path | None:
-    """Return the nearest ancestor AstrBot checkout from ``start``."""
+    """Return an AstrBot source checkout usable by the tests.
+
+    Checks ancestor directories first, then an importable ``astrbot`` package
+    (which covers editable installs and installed wheels), and finally the
+    standard host checkout for this development environment.
+    """
     for parent in (start, *start.parents):
         if (parent / "astrbot/core/__init__.py").is_file():
             return parent
+    try:
+        import astrbot
+    except ImportError:
+        pass
+    else:
+        if astrbot.__file__:
+            package_root = Path(astrbot.__file__).resolve().parent
+            if (package_root / "core/__init__.py").is_file():
+                return package_root.parent
+    fallback = Path.home() / "dsh/python/astrbot/AstrBot"
+    if (fallback / "astrbot/core/__init__.py").is_file():
+        return fallback
     return None
 
 
@@ -88,7 +105,7 @@ def _cleanup():
 
     try:
         asyncio.run(sp.close())
-    except RuntimeError:
+    except Exception:
         pass
     for key, value in _OLD_ENV.items():
         if value is None:

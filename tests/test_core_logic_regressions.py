@@ -17,7 +17,8 @@ import pytest
 from conftest import find_astrbot_root
 
 HOST_ROOT = find_astrbot_root(Path(__file__).resolve().parent)
-assert HOST_ROOT is not None, "AstrBot checkout not found above tests directory"
+if HOST_ROOT is None:
+    pytest.skip("AstrBot checkout not found", allow_module_level=True)
 if str(HOST_ROOT) not in sys.path:
     sys.path.insert(0, str(HOST_ROOT))
 

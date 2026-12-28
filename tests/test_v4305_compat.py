@@ -33,15 +33,19 @@ def _legacy_kv_keys(scope: str, scope_id: str) -> set[str]:
 
 
 def _imported_names(tree: ast.Module, module_suffix: str) -> list[str]:
-    """Return names imported from modules ending with ``module_suffix``."""
-    return [
-        alias.name
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom)
-        and node.module
-        and node.module.endswith(module_suffix)
-        for alias in node.names
-    ]
+    """Return modules or names imported from modules ending with ``module_suffix``."""
+    names = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names.extend(
+                alias.name for alias in node.names if alias.name.endswith(module_suffix)
+            )
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            if node.module.endswith(module_suffix):
+                names.extend(
+                    f"{node.module}.{alias.name}" for alias in node.names
+                )
+    return names
 
 
 def test_package_sources_avoid_v4305_missing_core_storage():
@@ -64,7 +68,20 @@ def test_package_sources_avoid_v4305_missing_core_storage():
 def test_import_scan_detects_nested_bad_import():
     """AST scan must catch bad imports inside functions, not just at module level."""
     nested_import = "def f():\n    from astrbot.core.storage import sp\n"
-    assert _imported_names(ast.parse(nested_import), "astrbot.core.storage") == ["sp"]
+    assert _imported_names(
+        ast.parse(nested_import), "astrbot.core.storage"
+    ) == ["astrbot.core.storage.sp"]
+
+
+def test_import_scan_detects_plain_import():
+    """AST scan must catch ``import astrbot.core.storage`` as well as ImportFrom."""
+    plain_import = (
+        "import astrbot.core.storage\n"
+        "def f():\n    import astrbot.core.storage as storage\n"
+    )
+    assert _imported_names(
+        ast.parse(plain_import), "astrbot.core.storage"
+    ) == ["astrbot.core.storage", "astrbot.core.storage"]
 
 
 def test_host_core_exports_sp():
